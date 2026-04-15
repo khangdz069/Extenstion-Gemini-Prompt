@@ -1,12 +1,24 @@
 {
   "manifest_version": 3,
   "name": "Gemini Sirius Bot",
-  "version": "1.6",
-  "permissions": ["activeTab", "scripting"],
+  "version": "2.0",
+  "side_panel": {
+    "default_path": "popup.html"
+  },
+  "permissions": [
+    "scripting",
+    "activeTab",
+    "tabs",
+    "storage"
+  ],
   "host_permissions": [
     "https://gemini.google.com/*",
-    "https://api.telegram.org/*"
-  ],
+    "https://*.loca.lt/*", 
+    "https://*.ngrok-free.app/*"
+],
+  "background": {
+    "service_worker": "background.js"
+  },
   "action": {
     "default_popup": "popup.html"
   }

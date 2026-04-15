@@ -114,3 +114,5 @@ document.getElementById('sendBtn').addEventListener('click', async () => {
         alert("Vui lòng mở tab Gemini trước khi chạy!");
     }
 });
+
+
