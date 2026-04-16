@@ -1,195 +1,202 @@
-const BRIDGE_URL = 'http://localhost:3000'; // Đổi thành URL Ngrok nếu chạy từ xa
+const BRIDGE_URL = 'http://localhost:3000';
 const TELEGRAM_TOKEN = '8063358037:AAE8c9OqmZL6tUdBqELFjzqyRcjjtI4Lx_s';
 const TELEGRAM_CHAT_ID = '8309748763';
 
-// ─── Long-polling: Nhận lệnh từ Bridge, tiêm vào Gemini ──────────────────────
+// ── KeepAlive: tránh Chrome kill Service Worker sau 30s idle ──────────────────
+chrome.alarms.create('keepAlive', { periodInMinutes: 0.4 });
+chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === 'keepAlive' && !globalThis._pollingActive) {
+        console.log('[BG] SW hồi sinh, restart polling...');
+        startLongPolling();
+    }
+});
+
+// ── Long-polling: chờ lệnh từ Bridge ─────────────────────────────────────────
 async function startLongPolling() {
+    if (globalThis._pollingActive) return;
+    globalThis._pollingActive = true;
+    console.log('[BG] Polling bắt đầu...');
+
     while (true) {
         try {
-            const response = await fetch(`${BRIDGE_URL}/wait-command`, {
+            const res = await fetch(`${BRIDGE_URL}/wait-command`, {
                 headers: { 'ngrok-skip-browser-warning': 'true' }
             });
-            const data = await response.json();
-
+            const data = await res.json();
             if (data && data.prompt) {
-                console.log('[BG] Nhận lệnh, đang tìm tab Gemini...');
-                const geminiTabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
-
-                if (geminiTabs.length > 0) {
-                    const geminiTab = geminiTabs[0];
-
-                    // Lưu lại tab + window đang active của người dùng
-                    const [currentTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-                    const currentWindowId = currentTab?.windowId;
-
-                    // Flash-focus: switch sang tab Gemini trong đúng 1 giây
-                    await chrome.tabs.update(geminiTab.id, { active: true });
-                    await chrome.windows.update(geminiTab.windowId, { focused: true });
-
-                    // Đợi tab render xong rồi mới tiêm (quan trọng!)
-                    await sleep(800);
-
-                    chrome.scripting.executeScript({
-                        target: { tabId: geminiTab.id },
-                        func: injectAndWait,
-                        args: [data.prompt]
-                    });
-
-                    // Trả focus về tab cũ sau 1.5s (sau khi insertText đã chạy xong)
-                    await sleep(1500);
-                    if (currentTab) {
-                        await chrome.tabs.update(currentTab.id, { active: true });
-                        if (currentWindowId) {
-                            await chrome.windows.update(currentWindowId, { focused: true });
-                        }
-                    }
-                } else {
-                    console.warn('[BG] Không tìm thấy tab Gemini đang mở!');
-                }
+                console.log('[BG] Nhận lệnh, tiêm vào Gemini...');
+                await handlePrompt(data.prompt);
             }
         } catch (err) {
-            console.warn('[BG] Lỗi kết nối Bridge, thử lại sau 5s:', err.message);
+            console.warn('[BG] Lỗi Bridge, thử lại sau 5s:', err.message);
             await sleep(5000);
         }
     }
 }
 
-// ─── Nhận kết quả từ content script (tránh CSP) ──────────────────────────────
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-    if (request.action === 'GEMINI_DONE') {
-        console.log(`[BG] Nhận kết quả (${request.data.length} ký tự), đang gửi...`);
+// ── Tiêm script vào tab Gemini ────────────────────────────────────────────────
+async function handlePrompt(promptText) {
+    const tabs = await chrome.tabs.query({ url: 'https://gemini.google.com/*' });
+    if (!tabs.length) { console.error('[BG] Không thấy tab Gemini!'); return; }
 
-        // Chạy song song: gửi Telegram + gửi về Bridge cho n8n
-        Promise.all([
-            sendToTelegram(request.data),
-            sendToBridge(request.data)
-        ]).then(() => {
-            console.log('[BG] Đã hoàn tất gửi Telegram + Bridge!');
-        });
-
-        sendResponse({ ok: true });
-    }
-    return true;
-});
-
-// ─── Gửi file .txt về Telegram ────────────────────────────────────────────────
-async function sendToTelegram(textContent) {
-    const blob = new Blob([textContent], { type: 'text/plain' });
-    const formData = new FormData();
-    formData.append('chat_id', TELEGRAM_CHAT_ID);
-    formData.append('document', blob, 'Sirius_Output.txt');
-    formData.append('caption', `📄 Kết quả Gemini (${textContent.length} ký tự)`);
-
-    try {
-        const res = await fetch(
-            `https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendDocument`,
-            { method: 'POST', body: formData }
-        );
-        if (res.ok) console.log('[BG] Telegram: gửi thành công!');
-        else console.error('[BG] Telegram lỗi:', await res.text());
-    } catch (err) {
-        console.error('[BG] Lỗi gửi Telegram:', err);
-    }
+    // Tiêm MỘT hàm wrapper duy nhất chứa toàn bộ logic
+    // (fillAndSend + startPolling phải cùng scope khi chạy trong tab)
+    await chrome.scripting.executeScript({
+        target: { tabId: tabs[0].id },
+        func: geminiWorker,   // <-- hàm duy nhất, tự chứa mọi thứ bên trong
+        args: [promptText]
+    });
 }
 
-// ─── Gửi kết quả về Bridge để Bridge trả cho n8n ─────────────────────────────
-async function sendToBridge(textContent) {
-    try {
-        const res = await fetch(`${BRIDGE_URL}/result`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'ngrok-skip-browser-warning': 'true'
-            },
-            body: JSON.stringify({ result: textContent, length: textContent.length })
-        });
-        if (res.ok) console.log('[BG] Bridge /result: OK');
-        else console.error('[BG] Bridge lỗi:', await res.text());
-    } catch (err) {
-        console.error('[BG] Lỗi gửi Bridge:', err);
-    }
-}
+// ── WORKER: chạy trong context tab Gemini ────────────────────────────────────
+// Tất cả logic nằm trong 1 hàm duy nhất vì executeScript chỉ serialize hàm này,
+// các hàm khác trong background.js KHÔNG tồn tại trong scope của tab.
+function geminiWorker(promptText) {
 
-// ─── Helper ───────────────────────────────────────────────────────────────────
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
-
-// ─── Khởi động ────────────────────────────────────────────────────────────────
-startLongPolling();
-
-// ─── Script tiêm vào tab Gemini ───────────────────────────────────────────────
-// (Hàm này chạy trong context của trang Gemini, không dùng được biến ngoài)
-function injectAndWait(promptText) {
-    console.log('[Inject] Bắt đầu xử lý prompt...');
-
+    // ── Bước 1: Tìm textbox ────────────────────────────────────────────────────
     const editor = document.querySelector('div[role="textbox"]');
     if (!editor) {
-        console.error('[Inject] Không tìm thấy ô nhập liệu!');
+        console.error('[Worker] Không tìm thấy textbox!');
         return;
     }
+    console.log('[Worker] Tìm thấy textbox, bắt đầu fill...');
 
-    // Dán nội dung (không dùng clipboard vì cần user focus)
+    // ── Bước 2: Xóa nội dung cũ + ghi text mới ────────────────────────────────
+    // KHÔNG dùng execCommand (cần OS focus → fail khi tab minimize)
+    // Dùng innerHTML + InputEvent → chỉ cần DOM focus, tab có thể ẩn hoàn toàn
     editor.focus();
-    document.execCommand('selectAll', false, null);
-    document.execCommand('delete', false, null);
-    document.execCommand('insertText', false, promptText);
-    editor.dispatchEvent(new Event('input', { bubbles: true }));
+    editor.innerHTML = '';
 
-    // Bấm gửi sau 1s (để Gemini kích hoạt nút Send)
+    const p = document.createElement('p');
+    p.textContent = promptText;
+    editor.appendChild(p);
+
+    // Fire InputEvent để Angular/framework của Gemini nhận biết có text mới
+    editor.dispatchEvent(new InputEvent('input', {
+        inputType: 'insertText',
+        data: promptText,
+        bubbles: true,
+        cancelable: true,
+        composed: true
+    }));
+
+    console.log('[Worker] Đã điền text, chờ 1.5s rồi bấm Send...');
+
+    // ── Bước 3: Bấm Send ───────────────────────────────────────────────────────
     setTimeout(() => {
-        const sendBtn = document.querySelector('button[jsname="V67oZd"]') ||
-                        document.querySelector('button[aria-label*="Send"]');
+        function tryClickSend(attempt) {
+            const btn = document.querySelector('button[jsname="V67oZd"]') ||
+                        document.querySelector('button[aria-label*="Send"]') ||
+                        document.querySelector('button[aria-label*="send"]');
 
-        if (sendBtn && !sendBtn.disabled) {
-            sendBtn.click();
-            console.log('[Inject] Đã click nút Send!');
-        } else {
-            editor.dispatchEvent(new KeyboardEvent('keydown', {
-                key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true
-            }));
-            console.log('[Inject] Đã gửi bằng Enter!');
+            if (btn && !btn.disabled) {
+                btn.click();
+                console.log(`[Worker] Click Send thành công (lần ${attempt})!`);
+            } else if (attempt < 5) {
+                // Retry mỗi 500ms tối đa 5 lần (Angular cần vài tick để enable nút)
+                console.log(`[Worker] Nút chưa active, thử lại... (${attempt}/5)`);
+                setTimeout(() => tryClickSend(attempt + 1), 500);
+            } else {
+                // Fallback cuối cùng: Enter key
+                editor.dispatchEvent(new KeyboardEvent('keydown', {
+                    key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true
+                }));
+                console.log('[Worker] Fallback: gửi bằng Enter!');
+            }
         }
+        tryClickSend(1);
 
-        // Bắt đầu thuật toán stableCount sau 3s (cho Gemini "suy nghĩ")
+        // ── Bước 4: Polling kết quả ─────────────────────────────────────────────
+        // Chạy ngầm trong tab — đọc DOM, không cần focus
+        console.log('[Worker] Chờ 5s cho Gemini bắt đầu trả lời...');
         setTimeout(() => {
             let lastLength = 0;
             let stableCount = 0;
+            let alreadySent = false;
 
             const timer = setInterval(() => {
-                // Gemini đang gõ? Nếu có nút Stop → chưa xong
-                const isTyping = document.querySelector('button[aria-label*="Stop"]');
+                if (alreadySent) { clearInterval(timer); return; }
 
-                // Lấy response cuối cùng
-                const responses = document.querySelectorAll(
-                    '.model-response-text, .response-content, [data-message-author-role="model"]'
-                );
+                const isTyping = !!document.querySelector('button[aria-label*="Stop"]');
 
-                if (responses.length === 0) return;
+                // Thử nhiều selector khác nhau của Gemini (UI thay đổi theo version)
+                const candidates = [
+                    ...document.querySelectorAll('model-response'),
+                    ...document.querySelectorAll('.model-response-text'),
+                    ...document.querySelectorAll('message-content'),
+                    ...document.querySelectorAll('[data-message-author-role="model"]'),
+                    ...document.querySelectorAll('.response-content')
+                ];
 
-                const content = responses[responses.length - 1].innerText.trim();
+                if (candidates.length === 0) {
+                    console.log('[Poll] Chưa thấy response element...');
+                    return;
+                }
+
+                const lastEl = candidates[candidates.length - 1];
+                const content = lastEl.innerText.trim();
                 const currentLength = content.length;
 
-                console.log(`[Inject] Độ dài: ${currentLength}, stable: ${stableCount}, isTyping: ${!!isTyping}`);
+                console.log(`[Poll] len=${currentLength} stable=${stableCount} typing=${isTyping}`);
 
-                if (currentLength > 0) {
+                if (currentLength > 50) { // Bỏ qua nếu quá ngắn (chưa thực sự có nội dung)
                     if (currentLength === lastLength && !isTyping) {
                         stableCount++;
-                        if (stableCount >= 3) {
+                        if (stableCount >= 4) { // 4 nhịp × 1.5s = 6s ổn định → xác nhận xong
+                            alreadySent = true;
                             clearInterval(timer);
-                            console.log('[Inject] Gemini xong! Đang gửi về background...');
-
-                            // Gửi về background.js qua sendMessage (tránh CSP)
-                            chrome.runtime.sendMessage({
-                                action: 'GEMINI_DONE',
-                                data: content
-                            });
+                            console.log('[Poll] Gemini đã xong! Gửi về background...');
+                            chrome.runtime.sendMessage({ action: 'GEMINI_DONE', data: content });
                         }
                     } else {
                         lastLength = currentLength;
                         stableCount = 0;
                     }
                 }
-            }, 1500); // Quét mỗi 1.5s
-        }, 3000);
+            }, 1500);
 
-    }, 1000);
+        }, 5000); // 5s cho Gemini bắt đầu sinh text
+
+    }, 1500);
 }
+
+// ── Nhận kết quả từ tab → gửi Telegram + n8n ────────────────────────────────
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request.action === 'GEMINI_DONE') {
+        console.log(`[BG] Kết quả nhận được: ${request.data.length} ký tự`);
+        Promise.all([
+            sendToTelegram(request.data),
+            sendToBridge(request.data)
+        ]).then(() => console.log('[BG] Đã gửi Telegram + Bridge!'));
+        sendResponse({ ok: true });
+    }
+    return true;
+});
+
+async function sendToTelegram(text) {
+    const blob = new Blob([text], { type: 'text/plain' });
+    const form = new FormData();
+    form.append('chat_id', TELEGRAM_CHAT_ID);
+    form.append('document', blob, 'Sirius_Output.txt');
+    form.append('caption', `📄 Kết quả Gemini — ${text.length} ký tự`);
+    try {
+        const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendDocument`,
+            { method: 'POST', body: form });
+        console.log(res.ok ? '[BG] Telegram OK' : '[BG] Telegram lỗi: ' + await res.text());
+    } catch (e) { console.error('[BG] Lỗi Telegram:', e); }
+}
+
+async function sendToBridge(text) {
+    try {
+        const res = await fetch(`${BRIDGE_URL}/result`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'ngrok-skip-browser-warning': 'true' },
+            body: JSON.stringify({ result: text, length: text.length })
+        });
+        console.log(res.ok ? '[BG] Bridge OK' : '[BG] Bridge lỗi: ' + await res.text());
+    } catch (e) { console.error('[BG] Lỗi Bridge:', e); }
+}
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+startLongPolling();
