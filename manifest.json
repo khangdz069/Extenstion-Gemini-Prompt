@@ -1,13 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Gemini Sirius Bot",
-  "version": "4.0",
+  "version": "5.0",
   "permissions": [
     "scripting",
     "activeTab",
     "tabs",
     "storage",
-    "alarms"
+    "alarms",
+    "debugger"
   ],
   "host_permissions": [
     "https://gemini.google.com/*",
